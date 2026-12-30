@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+#![dialect(Rust)]
+use std::io::{self, Read, Write};
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+// Little-endian u32 stream. Each record starts with mode and two word
+// counts. Buffer output so a bad record cannot return a partial batch.
+fn evaluate(data: &[u32], out: &mut Vec<u8>) -> bool {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data.len() - pos < 3 { return false; }
+        let op = data[pos];
+        let n = data[pos + 1] as usize;
+        let m = data[pos + 2] as usize;
+        pos += 3;
+        if n + m > data.len() - pos { return false; }
+        let a = &data[pos..pos + n];
+        let b = &data[pos + n..pos + n + m];
+        pos += n + m;
+        if op == 24 {
+            if !kernel::run(a, b, out) { return false; }
+        } else { return false; }
+    }
+    true
+}
+
+fn main() {
+    let mut bytes = Vec::new();
+    io::stdin().take(16777217u64).read_to_end(&mut bytes).unwrap();
+    if bytes.len() > 16777216 || bytes.len() % 4 != 0 { std::process::exit(2); }
+    let mut data = Vec::with_capacity(bytes.len() / 4);
+    for x in bytes.chunks_exact(4) {
+        data.push(u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    }
+    let mut out = Vec::new();
+    if !evaluate(&data, &mut out) { std::process::exit(2); }
+    io::stdout().write_all(&out).unwrap();
+}
+
+mod kernel {
+    #![dialect(Rust)]
+
+    mod sweep {
+        #![dialect(Rattle)]
+
+        // Given intervals sorted by start, equality means that the next
+        // interval touches the current one without sharing any points.
+        #[total]
+        pub fn overlaps(start: u32, end: u32) -> bool
+            ensures { start < end → result ≡ true }
+            ensures { end ≤ start → result ≡ false }
+        {
+            start < end
+        }
+    }
+
+    // Flip the sign bit to sort signed endpoints as unsigned words.
+    const SIGN: u32 = 0x80000000;
+
+    pub fn run(a: &[u32], b: &[u32], out: &mut Vec<u8>) -> bool {
+        if !b.is_empty() || a.len() > 2000000 || a.len() % 2 != 0 { return false; }
+        if a.is_empty() { return true; }
+        let mut rows = Vec::with_capacity(a.len() / 2);
+        for pair in a.chunks_exact(2) {
+            let left = pair[0] ^ SIGN;
+            let right = pair[1] ^ SIGN;
+            if left >= right { return false; }
+            rows.push((left, right));
+        }
+        rows.sort_unstable();
+        let (mut start, mut end) = rows[0];
+        for &(x, y) in &rows[1..] {
+            if sweep::overlaps(x, end) {
+                if y > end { end = y; }
+            } else {
+                crate::emit(out, start ^ SIGN);
+                crate::emit(out, end ^ SIGN);
+                start = x;
+                end = y;
+            }
+        }
+        crate::emit(out, start ^ SIGN);
+        crate::emit(out, end ^ SIGN);
+        true
+    }
+}
+
